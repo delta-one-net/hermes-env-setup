@@ -26,25 +26,25 @@ jobs:
     name: Unit tests + plugin validation
     runs-on: ubuntu-latest
     env:
-      HERMES_HOME: /tmp/hermes-home
+      HERMES_HOME: /tmp/hermes-ci-home
+      HERMES_RUNTIME: ${{ runner.temp }}/hermes-agent
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
       - name: Fetch pinned Hermes runtime
         run: |
           git clone --depth 1 --branch v0.23.6 \
-            https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
-      - name: Install Hermes (exact-pinned deps)
-        run: pip install "$RUNNER_TEMP/hermes-agent"
-      - name: Hermetic unit tests
-        run: |
+            https://github.com/NousResearch/hermes-agent "$HERMES_RUNTIME"
           mkdir -p "$HERMES_HOME"
-          python3 -m unittest discover -s tests -v
+      - name: Set up uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+      # pip cannot resolve Hermes' deps (hermes pins Pillow==13.0.0 while
+      # browser-harness's sdist metadata pins pillow==12.3.0) — the uv.lock
+      # is the only consistent resolution, same one the PM installs.
+      - name: Install Hermes from its uv.lock
+        run: uv sync --project "$HERMES_RUNTIME" --frozen
+      - name: Hermetic unit tests
+        run: uv run --project "$HERMES_RUNTIME" python -m unittest discover -s tests -v
       - name: Plugin manifest + security validation
-        run: |
-          hermes plugins validate "$GITHUB_WORKSPACE"
+        run: uv run --project "$HERMES_RUNTIME" hermes plugins validate "$GITHUB_WORKSPACE"
       - name: Plugin doctor (import + registration probe)
-        run: |
-          hermes plugins doctor "$GITHUB_WORKSPACE"
+        run: uv run --project "$HERMES_RUNTIME" hermes plugins doctor "$GITHUB_WORKSPACE"
