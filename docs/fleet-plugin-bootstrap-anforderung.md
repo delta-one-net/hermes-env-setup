@@ -123,7 +123,7 @@ bootstrapPlugins:
   enabled: true
   plugins:
     - repo: delta-one-net/hermes-env-setup
-      ref: <VOLLSTÄNDIGER 40-ZEICHEN-SHA DES v0.4.0-RELEASE-COMMITS>  # siehe CHANGELOG.md; bewusst bumpen
+      ref: 9558d8e7af28329cc183d96af31c0f0ea5d7cbd0   # v0.4.0-Release-SHA; bewusst bumpen
 ```
 
 ## Offene Punkte, die nur du beantworten kannst (2 Minuten)

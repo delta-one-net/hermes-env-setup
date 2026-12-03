@@ -2,6 +2,8 @@
 
 ## 0.4.0 — 2026-12-03
 
+Release-Commit (für `hermes plugins install --ref`): `9558d8e7af28329cc183d96af31c0f0ea5d7cbd0`
+
 Hardening release. Same architecture, four security/correctness bugs fixed,
 zero private core imports, formal test suite.
 
