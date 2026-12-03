@@ -4,9 +4,16 @@
 **Von:** Nick Hechtel / Charis
 **Scope:** einmalige Chart-Erweiterung (~20 Zeilen Template + 1 Value). Danach
 verteilen sich Plugins automatisch auf alle bestehenden und künftigen Tenants.
-**Bezug:** Outline-Runbook „New Tenant" (`new-tenant-rTK0iu91Zt`) — die
+**Bezug:** Outline-Runbook „New Tenant“ (`new-tenant-rTK0iu91Zt`) — die
 Plugin-Stufe fehlt dort komplett; diese Erweiterung schließt die Lücke, ohne
 am Runbook-Ablauf (Bifrost → Infisical → HelmRelease) etwas zu ändern.
+
+> **Status: UMGESETZT (2026-12-03).** Das Chart hat `bootstrapPlugins`
+> (Value + initContainer) bereits gebaut; sechs Tenants nutzen es produktiv
+> (do-nick, nick-marcus, foma-michael, foma-alexander, fut-lars,
+> bosch-christian) — alle auf `main`-Tracking ohne `ref`-Pin, d.h. sie
+> ziehen v0.4.0 beim nächsten Pod-Rollout automatisch. Die „offenen
+> Punkte“ unten sind damit beantwortet — Antworten im Footer.
 
 ---
 
@@ -157,5 +164,23 @@ Warnungen, Profil-Isolation und kanonische .env-Schreibweise getestet.*
 auf der die Desktop-App läuft — der initContainer provisioniert ausschließlich
 die Agent-Hälfte. Jedes Client-Gerät braucht einmalig den One-Click-Link
 `hermes://plugin/install?repo=delta-one-net/hermes-env-setup&enable=1`
-(andernfalls feuert das Tool, der Nutzer sieht kein Formular, der Agent läuft
+(anderenfalls feuert das Tool, der Nutzer sieht kein Formular, der Agent läuft
 in den Timeout).*
+
+---
+
+## Antworten auf die offenen Punkte (aus dem gebauten Chart, 2026-12-03)
+
+1. **Volume:** PVC `<release>-data` (Helper `hermes-agent.pvcName`,
+   20Gi, storageClass `longhorn`), gemountet als `data` auf **`/opt/data`** —
+   der initContainer bindet über denselben `hermes-agent.volumeMounts`-Helper
+   exakt wie die Main-Container.
+2. **UID/GID:** `podSecurityContext` — `runAsUser: 10000`,
+   `runAsGroup: 10000`, `fsGroup: 10000` (`fsGroupChangePolicy:
+   OnRootMismatch`); der initContainer erbt `containerSecurityContext`.
+3. **Egress:** die NetworkPolicy erlaubt TCP 443 ins öffentliche Internet
+   (`ipBlock 0.0.0.0/0` mit RFC1918/CGNAT/link-local-Ausnahmen) —
+   `github.com` und `codeload.github.com` gehen durch, keine Ausnahme nötig.
+4. **Wertegestaltung:** `bootstrapPlugins` ist ein normales Chart-Value und
+   wird per Tenant in der HelmRelease überschrieben — genau so leben es
+   bereits 6 Tenants. Chart-Default bleibt `enabled: false`.
