@@ -116,6 +116,7 @@ async def _prompt_handler(args: dict) -> str:
 
     req = created["request"]
     rid = req["id"]
+    profile = req.get("profile") or core._turn_profile()
     try:
         wait_s = int((args or {}).get("timeout_seconds") or DEFAULT_WAIT_S)
     except (TypeError, ValueError):
@@ -131,17 +132,55 @@ async def _prompt_handler(args: dict) -> str:
             break
         await asyncio.sleep(1.5)
 
+    # Re-read AFTER the loop so a resolve that landed in the last poll gap is
+    # not reported as a timeout (and then accidentally consumed).
     snapshot = reg.get(rid) or {}
+    status = snapshot.get("status", "superseded")
     reg.mark_consumed(rid)
 
-    if status == "resolved":
-        return _result({
-            "status": "resolved",
+    if status in ("resolved", "partial", "failed"):
+        payload = {
+            "status": status,
             "configured": snapshot.get("configured", []),
             "skipped": snapshot.get("skipped", []),
-            "note": ("Values were saved directly to .env and are live in the "
-                     "process — continue the setup without ever seeing them."),
-        })
+        }
+        errors = snapshot.get("errors") or []
+        if errors:
+            payload["errors"] = errors
+        live = False
+        if status != "failed" and payload["configured"] and profile == core._turn_profile():
+            # The dashboard wrote the values in ANOTHER process — pull the
+            # fresh .env into this turn's scope so the setup can continue now.
+            live = core.refresh_current_scope(profile)
+        payload["live"] = live
+        if status == "resolved":
+            if payload["configured"]:
+                payload["note"] = (
+                    "Values were saved directly to .env and are live in this profile's scope "
+                    "— continue the setup without ever seeing them."
+                    if live else
+                    "Values were saved directly to .env. They are NOT yet visible in this "
+                    "running turn's scope — tell the user to send one more message and "
+                    "continue in the next turn; never ask for or re-enter the values."
+                )
+            else:
+                payload["note"] = (
+                    "No values were saved — the user left every field empty (see skipped). "
+                    "Ask whether they want to retry now or continue without these settings."
+                )
+        elif status == "partial":
+            payload["note"] = (
+                "Some values were saved, but at least one write FAILED (see errors). "
+                "Report the failed variable names, ask the user to check the cause "
+                "(e.g. permissions), then re-prompt with env_setup_prompt for just those."
+            )
+        else:
+            payload["note"] = (
+                "NONE of the values could be written (see errors). Do NOT continue the "
+                "setup as if it succeeded. Report the error, fix the cause, and either "
+                "re-prompt with env_setup_prompt or ask the user to set the values manually."
+            )
+        return _result(payload)
     if status == "cancelled":
         return _result({
             "status": "cancelled",
@@ -169,22 +208,24 @@ async def _prompt_handler(args: dict) -> str:
 STATUS_SCHEMA = {
     "name": "env_setup_status",
     "description": (
-        "Check credential/configuration status WITHOUT exposing values. Either "
-        "pass 'variables' with specific ENV names to check (returns set/unset "
-        "flags for exactly those), or omit it to list missing credentials "
-        "declared by installed plugins (their requires_env) plus any setup "
-        "form the user completed after an env_setup_prompt timeout. Use before "
-        "starting a setup to see what is missing, or after a timeout to pick "
-        "up late completions. Never returns values."
+        "Check credential/configuration status WITHOUT exposing values, scoped "
+        "to THIS profile. Either pass 'variables' with specific ENV names to "
+        "check (returns set/unset flags for exactly those), or omit it to "
+        "list missing credentials declared by installed plugins (their "
+        "requires_env) plus any setup form the user completed after an "
+        "env_setup_prompt timeout. Use before starting a setup to see what is "
+        "missing, or after a timeout to pick up late completions. Never "
+        "returns values, and never shows another profile's requests."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "variables": {
-                "type": "array",
+                "type": ["array", "string"],
                 "description": (
                     "Specific ENV variable names to check, e.g. "
-                    "['OPENAI_API_KEY', 'EMAIL_PASSWORD']. Max 24."
+                    "['OPENAI_API_KEY', 'EMAIL_PASSWORD']. Pass a JSON array "
+                    "or the same array as a JSON-encoded string. Max 24."
                 ),
                 "items": {"type": "string"},
             },
@@ -196,12 +237,26 @@ STATUS_SCHEMA = {
 
 async def _status_handler(args: dict) -> str:
     reg = core.get_registry()
-    snap = core.status_snapshot()
-    for late in snap["recently_resolved"]:
+    profile = core._turn_profile()
+    # Profile-scoped view: the agent never sees another profile's requests.
+    snap = core.status_snapshot(profile=profile)
+    late = snap["recently_resolved"]
+    for entry in late:
         # The agent now sees the outcome — mark it consumed so it stops resurfacing.
-        reg.mark_consumed(late["id"])
+        reg.mark_consumed(entry["id"])
+    live = False
+    if any((r.get("profile") or "default") == profile for r in late):
+        live = core.refresh_current_scope(profile)
 
     requested = (args or {}).get("variables")
+    if isinstance(requested, str):
+        try:
+            requested = json.loads(requested)
+        except (json.JSONDecodeError, ValueError):
+            return _result({
+                "error": "'variables' must be a JSON array of ENV names (or a "
+                         "JSON-encoded string of it)."
+            })
     checked = None
     if requested:
         result = core.check_variables(requested)
@@ -225,10 +280,13 @@ async def _status_handler(args: dict) -> str:
             for r in snap["open_requests"]
         ],
         "recently_resolved": [
-            {"id": r["id"], "profile": r.get("profile"),
-             "configured": r["configured"], "skipped": r["skipped"]}
-            for r in snap["recently_resolved"]
+            {"id": r["id"], "title": r.get("title"), "profile": r.get("profile"),
+             "status": r.get("status"),
+             "configured": r.get("configured", []), "skipped": r.get("skipped", []),
+             **({"errors": r["errors"]} if r.get("errors") else {})}
+            for r in late
         ],
+        "scope_refreshed": live,
     }
     return _result(compact)
 

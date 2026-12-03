@@ -146,18 +146,22 @@ function ResultPanel({ result, onDone, t }) {
       })
     )
   }
+  const errorText = result.error
+    || (result.errors && result.errors.length ? result.errors.join(' · ') : '')
   return jsxs('div', {
     className: 'flex flex-col gap-4',
     children: [
       jsx('div', {
         className: cn('rounded-lg border p-4',
-          result.ok ? 'border-(--ui-stroke-secondary)' : 'border-red-400'),
-        children: lines,
+          result.ok && !errorText ? 'border-(--ui-stroke-secondary)' : 'border-red-400'),
+        children: lines.length
+          ? lines
+          : jsx('span', { className: 'text-sm text-(--ui-text-secondary)', children: t('nothingSaved') }),
       }),
-      result.errors && result.errors.length
+      errorText
         ? jsx('div', {
             className: 'text-sm text-red-400',
-            children: result.errors.join(' · '),
+            children: errorText,
           })
         : null,
       jsx('div', { className: 'text-[0.75rem] text-(--ui-text-quaternary)', children: t('privacyNote') }),
@@ -202,7 +206,9 @@ function SetupForm({ request, onResolve, onCancel, onResolved, onDone, t }) {
     setBusy(true)
     try {
       const res = await onResolve(provided, skipped)
-      setResult({ ok: !res.errors, ...res })
+      const failed = !res || res.ok === false
+        || (res.errors && res.errors.length) || !!res.error
+      setResult({ ...res, ok: !failed })
       if (onResolved) onResolved()
     } catch (err) {
       setResult({ ok: false, errors: [String((err && err.message) || err)] })
@@ -478,6 +484,7 @@ export default {
         saving: 'Speichert…',
         saved: 'Gespeichert:',
         skipped: 'Leer gelassen:',
+        nothingSaved: 'Es wurde nichts gespeichert.',
         cancel: 'Abbrechen',
         done: 'Fertig',
         required: 'Pflichtfeld',
@@ -501,6 +508,7 @@ export default {
         saving: 'Saving…',
         saved: 'Saved:',
         skipped: 'Left empty:',
+        nothingSaved: 'Nothing was saved.',
         cancel: 'Cancel',
         done: 'Done',
         required: 'required',

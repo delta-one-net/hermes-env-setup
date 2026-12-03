@@ -43,13 +43,23 @@ ends up in an ENV variable / `.env`. Examples:
    tells you which of those are already set — never re-request existing ones.
    Without `variables` it lists missing credentials declared by installed
    plugins (their requires_env).
-4. On `resolved`: the values are LIVE in the process. Continue the setup
-   immediately — do NOT ask the user what they typed, do NOT read values back.
-5. On `cancelled`: accept it, do not re-prompt right away. Offer alternatives
+4. On `resolved`: check the `live` flag. `live: true` → the values are in
+   this turn's scope, continue the setup immediately — do NOT ask the user
+   what they typed, do NOT read values back. `live: false` → they are on disk
+   but not in this turn yet: tell the user to send one more message and
+   continue in the next turn; never ask for or re-enter the values.
+5. On `partial`: some values were saved, others FAILED (see `errors`). Report
+   the failed variable names, ask the user to check the cause, then re-prompt
+   with `env_setup_prompt` for just those fields.
+6. On `failed`: NONE of the values were written. Do NOT continue as if it
+   succeeded — report the error, fix the cause, then re-prompt or offer
+   manual setup.
+7. On `cancelled`: accept it, do not re-prompt right away. Offer alternatives
    (user sets them manually in .env later; ask what they want to do).
-6. On `timeout`/`cancelled`: the form stays reachable in the desktop app
+8. On `timeout`/`cancelled`: the form stays reachable in the desktop app
    (🔐 chip). Call `env_setup_status` later to pick up a late completion before
-   re-prompting.
+   re-prompting — it also pulls the fresh values into the current scope
+   (`scope_refreshed: true`).
 
 ## Common variable contracts (orientation, not a catalog)
 

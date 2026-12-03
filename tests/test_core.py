@@ -1,215 +1,445 @@
-"""Offline unit tests for env-setup core.py.
+"""Hermetic unit tests for the env-setup plugin.
 
-Run with the hermes interpreter + the PM venv + the repo on sys.path, e.g.:
+No real ``.env`` is touched, no installed plugin is assumed: every test runs
+against a temporary Hermes home (``core._hermes_home`` patched) with its own
+profile directories. Requires the hermes-agent runtime on sys.path — that is
+the same interpreter a gateway session uses.
 
-    PYTHONPATH="$HOME/.hermes/installs/<hash>/environments/<hash>/venv/lib/python3.14/site-packages:$HOME/.hermes/hermes-agent" \
-      ~/.hermes/tools/python-3.14*/bin/python3 tests/test_core.py
+Run:
 
-(The exact venv hash dirs are visible in the environ of a running gateway
-process: `cat /proc/$(pgrep -f hermes_kernel | head -1)/environ | tr '\\0' '\\n' | grep PYTHONPATH`.)
-
-Tests 5 and 10 perform REAL .env writes with ENV_SETUP_TEST_* variables and
-clean them up again (pre-cleanup at start makes the suite idempotent).
+    python3 -m unittest discover -s tests -v
 """
 
+from __future__ import annotations
+
+import asyncio
 import importlib.util
-import types as types_mod
 import json
+import logging
 import os
 import sys
-import pathlib
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
 
-CORE = pathlib.Path(__file__).resolve().parents[1] / "core.py"
-API = pathlib.Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
-
-
-def load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+REPO = Path(__file__).resolve().parents[1]
+PKG = "env_setup_under_test"
 
 
-def main() -> int:
-    core = load(CORE, "core_a")
-    core2 = load(CORE, "core_b")
+def _load_package() -> types.ModuleType:
+    if PKG in sys.modules:
+        return sys.modules[PKG]  # type: ignore[return-value]
+    spec = importlib.util.spec_from_file_location(
+        PKG, REPO / "__init__.py", submodule_search_locations=[str(REPO)])
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[PKG] = module
+    spec.loader.exec_module(module)
+    return module
 
-    # pre-cleanup: strip any ENV_SETUP_TEST_* leftovers from a previous failed run
-    from hermes_constants import get_hermes_home
-    env_path = get_hermes_home() / ".env"
-    lines = env_path.read_text().splitlines(keepends=True)
-    kept = [l for l in lines if not l.startswith("ENV_SETUP_TEST_")]
-    if len(kept) != len(lines):
-        env_path.write_text("".join(kept))
 
-    # 1. singleton across import paths
-    assert core.get_registry() is core2.get_registry(), "singleton broken"
-    print("1. singleton shared across import paths: OK")
-    reg = core.get_registry()
+_pkg = _load_package()
+core = importlib.import_module(f"{PKG}.core")
+tools = importlib.import_module(f"{PKG}.tools")
 
-    # 2. invalid field names rejected (injection protection)
-    for bad in ("bad-name", "X=Y\nEVIL=1", "lower_case", "", "A" * 70, "A B"):
-        r = reg.create(fields=[{"name": bad}], title="t", reason="")
-        assert "error" in r, f"accepted invalid name {bad!r}"
-    assert "error" in reg.create(fields=[], title="t", reason="")
-    assert "error" in reg.create(fields=[{"name": "OK_NAME"}] * 2, title="t", reason="")
-    print("2. env-name validation rejects injection/dupes: OK")
 
-    # 3. valid request
-    r = reg.create(fields=[
-        {"name": "ENV_SETUP_TEST_HOST", "label": "Host", "secret": False, "required": True},
-        {"name": "ENV_SETUP_TEST_PASS", "label": "Pass", "secret": True, "required": True},
-    ], title="Selftest", reason="unit test")
-    assert "request" in r, r
-    rid = r["request"]["id"]
-    assert r["request"]["fields"][0]["set"] is False
-    assert r["request"]["fields"][1]["secret"] is True  # masked by default
-    print("3. request created:", rid)
+class TempHomeTestCase(unittest.TestCase):
+    """Every test gets its own Hermes root with two existing profiles."""
 
-    # 4. foreign key rejected
-    assert "error" in reg.resolve(rid, {"OTHER_VAR": "x"})
-    print("4. foreign field in resolve rejected: OK")
+    def setUp(self) -> None:
+        # broadcast_plugin_event() logs a loud (expected) traceback when no
+        # gateway runs in this process — silence ERROR-level noise for tests.
+        logging.disable(logging.ERROR)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        for profile in ("athene", "daedalus"):
+            (self.root / "profiles" / profile).mkdir(parents=True)
+        # The registry singleton is process-global and stateless (file-backed),
+        # but its file path is resolved per call — drop it so each test starts
+        # against THIS temp home with a fresh migration state.
+        sys.modules.pop(core._SINGLETON_KEY, None)
+        self.addCleanup(sys.modules.pop, core._SINGLETON_KEY, None)
+        patcher = mock.patch.object(core, "_hermes_home", lambda: self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    # 5. real resolve writes .env (empty value -> skipped, not written)
-    out = reg.resolve(rid, {"ENV_SETUP_TEST_HOST": "imap.example.test", "ENV_SETUP_TEST_PASS": "   "})
-    assert out["configured"] == ["ENV_SETUP_TEST_HOST"], out
-    assert out["skipped"] == ["ENV_SETUP_TEST_PASS"], out
-    from hermes_cli.config import get_env_value
-    assert get_env_value("ENV_SETUP_TEST_HOST") == "imap.example.test"
-    print("5. resolve wrote real .env value, skipped empty: OK")
 
-    # 6. catalog: dynamic plugin discovery only (no static presets), no value leakage
-    cat = core.catalog()
-    ids = [i["id"] for i in cat["integrations"]]
-    assert "plugin:homeassistant" in ids, ids  # requires_env discovered dynamically
-    assert all(i["id"].startswith("plugin:") for i in cat["integrations"]), ids
-    blob = json.dumps(cat)
-    assert "imap.example.test" not in blob, "value leaked into catalog!"
-    print("6. catalog: dynamic plugin discovery only, no value leak: OK")
+class EnvValidationTests(TempHomeTestCase):
+    def test_rejects_injection_and_duplicates(self):
+        reg = core.get_registry()
+        for bad in ("bad-name", "X=Y\nEVIL=1", "lower_case", "", "A" * 70, "A B"):
+            self.assertIn("error", reg.create([{"name": bad}], "t", ""))
+        self.assertIn("error", reg.create([], "t", ""))
+        self.assertIn("error", reg.create(
+            [{"name": "OK_NAME"}, {"name": "OK_NAME"}], "t", ""))
 
-    # 6b. check_variables: targeted set/unset flags (values never returned)
-    out = core.check_variables(["ENV_SETUP_TEST_HOST", "ENV_SETUP_TEST_PASS"])
-    assert out["variables"] == [
-        {"name": "ENV_SETUP_TEST_HOST", "set": True},
-        {"name": "ENV_SETUP_TEST_PASS", "set": False},
-    ], out
-    assert isinstance(core.check_variables(["bad-name"]), str)  # invalid -> error
-    assert isinstance(core.check_variables([]), str)  # empty -> error
-    print("6b. check_variables targeted flags: OK")
+    def test_field_defaults_are_masked_and_unresolved(self):
+        reg = core.get_registry()
+        out = reg.create([{"name": "SOME_KEY"}], "t", "")
+        field = out["request"]["fields"][0]
+        self.assertTrue(field["secret"])   # masked by default
+        self.assertFalse(field["required"])
+        self.assertFalse(field["set"])
+        self.assertNotIn("value", field)  # never a value
 
-    # 7. status snapshot: dynamic-only + request state present
-    snap = core.status_snapshot()
-    assert any(i["id"] == "plugin:homeassistant" for i in snap["integrations"])
-    assert "open_requests" in snap and "recently_resolved" in snap
-    print("7. status snapshot: OK")
 
-    # 8. supersede: an OPEN request gets closed when a newer one arrives
-    rx = reg.create(fields=[{"name": "ENV_SETUP_TEST_B"}], title="open", reason="")["request"]
-    rid2 = reg.create(fields=[{"name": "ENV_SETUP_TEST_A"}], title="2", reason="")["request"]["id"]
-    assert reg.get(rx["id"])["status"] == "superseded", reg.get(rx["id"])
-    print("8. new request supersedes old: OK")
+class CanonicalWriteTests(TempHomeTestCase):
+    def test_profile_write_is_canonical_quoted_and_private(self):
+        home = self.root / "profiles" / "athene"
+        (home / ".env").write_text("EXISTING=old\n", encoding="utf-8")
+        os.chmod(home / ".env", 0o600)
+        os.environ.pop("ENV_SETUP_TEST_WRITE", None)
+        self.addCleanup(os.environ.pop, "ENV_SETUP_TEST_WRITE", None)
 
-    # 9. cancel works exactly once
-    assert "cancelled" in reg.cancel(rid2)
-    assert "error" in reg.cancel(rid2)
-    print("9. cancel works exactly once: OK")
+        out = core.write_values(
+            {"ENV_SETUP_TEST_WRITE": 'päss word "quoted" \\ x'}, profile="athene")
+        self.assertEqual(out["configured"], ["ENV_SETUP_TEST_WRITE"])
 
-    # 10. write_values: direct configure flow
-    w = core.write_values({"ENV_SETUP_TEST_DIRECT": "dv", "ENV_SETUP_TEST_EMPTY": ""})
-    assert w["configured"] == ["ENV_SETUP_TEST_DIRECT"]
-    assert w["skipped"] == ["ENV_SETUP_TEST_EMPTY"]
-    print("10. write_values direct flow: OK")
+        env_file = home / ".env"
+        self.assertEqual(oct(env_file.stat().st_mode & 0o777), "0o600")
+        self.assertIn("EXISTING=old", env_file.read_text(encoding="utf-8"))
+        # canonical quoting round-trips exactly
+        from agent.secret_scope import build_profile_secret_scope
+        scope = build_profile_secret_scope(home)
+        self.assertEqual(scope["ENV_SETUP_TEST_WRITE"], 'päss word "quoted" \\ x')
+        self.assertEqual(scope["EXISTING"], "old")
+        # a routed profile's value never reaches this process's environment
+        self.assertIsNone(os.environ.get("ENV_SETUP_TEST_WRITE"))
 
-    # 11. dashboard backend router (minimal: requests flow only)
-    pa = load(API, "pa")
-    routes = sorted(getattr(r, "path", "?") for r in pa.router.routes)
-    assert routes == ["/requests", "/requests/{rid}/cancel", "/requests/{rid}/resolve"], routes
-    print("11. backend routes:", routes)
+    def test_blank_values_are_skipped_not_written(self):
+        out = core.write_values(
+            {"ENV_SETUP_TEST_SKIP": "   ", "ENV_SETUP_TEST_SET": "v"}, profile="athene")
+        self.assertEqual(out["configured"], ["ENV_SETUP_TEST_SET"])
+        self.assertEqual(out["skipped"], ["ENV_SETUP_TEST_SKIP"])
 
-    # cleanup: strip ENV_SETUP_TEST_* lines from .env, reset os.environ
-    lines = env_path.read_text().splitlines(keepends=True)
-    env_path.write_text("".join(l for l in lines if not l.startswith("ENV_SETUP_TEST_")))
-    for k in ("ENV_SETUP_TEST_HOST", "ENV_SETUP_TEST_DIRECT", "ENV_SETUP_TEST_PASS"):
-        os.environ.pop(k, None)
-    remaining = [l for l in env_path.read_text().splitlines() if l.startswith("ENV_SETUP_TEST_")]
-    assert not remaining, remaining
-    print("cleanup: .env restored (no ENV_SETUP_TEST_* left)")
+    def test_invalid_names_rejected_in_write_values(self):
+        out = core.write_values({"bad-name": "x"}, profile="athene")
+        self.assertEqual(out["configured"], [])
+        self.assertIn("invalid ENV name", out["errors"][0])
 
-    print("\nALL 11 CORE TESTS PASSED")
-    return 0
+    def test_missing_profile_home_is_an_error_not_a_silent_create(self):
+        out = core.write_values({"ENV_SETUP_TEST_X": "v"}, profile="ghost")
+        self.assertEqual(out["configured"], [])
+        self.assertTrue(out["errors"])
+
+
+class RequestFlowTests(TempHomeTestCase):
+    def test_foreign_field_rejected(self):
+        reg = core.get_registry()
+        rid = reg.create([{"name": "A_KEY"}], "t", "")["request"]["id"]
+        self.assertIn("error", reg.resolve(rid, {"OTHER_VAR": "x"}))
+
+    def test_required_fields_enforced_server_side(self):
+        reg = core.get_registry()
+        rid = reg.create([{"name": "REQ_KEY", "required": True}], "t", "")["request"]["id"]
+        result = reg.resolve(rid, {})
+        self.assertIn("error", result)
+        self.assertIn("REQ_KEY", result["error"])
+        self.assertEqual(reg.get(rid)["status"], "open")  # still fillable
+
+    def test_failed_write_reports_failed_status_and_errors(self):
+        reg = core.get_registry()
+        rid = reg.create([{"name": "FAIL_KEY"}], "t", "")["request"]["id"]
+        with mock.patch("hermes_cli.config.save_env_value",
+                        side_effect=OSError("disk full")):
+            result = reg.resolve(rid, {"FAIL_KEY": "x"})
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["configured"], [])
+        self.assertIn("disk full", result["errors"][0])
+        self.assertEqual(reg.get(rid)["status"], "failed")
+        self.assertEqual(reg.get(rid)["errors"], result["errors"])
+
+    def test_partial_write_reports_partial_status(self):
+        reg = core.get_registry()
+        rid = reg.create(
+            [{"name": "PART_A"}, {"name": "PART_B"}], "t", "")["request"]["id"]
+
+        real_save = __import__("hermes_cli.config", fromlist=["save_env_value"]).save_env_value
+
+        def flaky(key, value, *args, **kwargs):
+            if key == "PART_B":
+                raise OSError("nope")
+            return real_save(key, value, *args, **kwargs)
+
+        with mock.patch("hermes_cli.config.save_env_value", side_effect=flaky):
+            result = reg.resolve(rid, {"PART_A": "a", "PART_B": "b"})
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["configured"], ["PART_A"])
+        self.assertEqual(len(result["errors"]), 1)
+
+    def test_cancel_works_once(self):
+        reg = core.get_registry()
+        rid = reg.create([{"name": "C_KEY"}], "t", "")["request"]["id"]
+        self.assertIn("cancelled", reg.cancel(rid))
+        self.assertIn("error", reg.cancel(rid))
+
+
+class ProfileScopingTests(TempHomeTestCase):
+    def test_new_request_supersedes_only_same_profile(self):
+        reg = core.get_registry()
+        athene = reg.create([{"name": "A_KEY"}], "A", "", profile="athene")["request"]
+        default = reg.create([{"name": "D_KEY"}], "D", "", profile="default")["request"]
+        self.assertEqual(reg.get(athene["id"])["status"], "open")
+        self.assertEqual(reg.get(default["id"])["status"], "open")
+        athene2 = reg.create([{"name": "A2_KEY"}], "A2", "", profile="athene")["request"]
+        self.assertEqual(reg.get(athene["id"])["status"], "superseded")
+        self.assertEqual(reg.get(default["id"])["status"], "open")  # untouched
+        self.assertEqual(reg.get(athene2["id"])["status"], "open")
+
+    def test_status_snapshot_is_profile_scoped(self):
+        reg = core.get_registry()
+        a = reg.create([{"name": "A_KEY"}], "A", "", profile="athene")["request"]
+        d = reg.create([{"name": "D_KEY"}], "D", "", profile="default")["request"]
+        reg.resolve(a["id"], {"A_KEY": "a"})
+        reg.resolve(d["id"], {"D_KEY": "d"})
+        athene_view = core.status_snapshot(profile="athene")
+        default_view = core.status_snapshot(profile="default")
+        self.assertEqual([r["title"] for r in athene_view["recently_resolved"]], ["A"])
+        self.assertEqual([r["title"] for r in default_view["recently_resolved"]], ["D"])
+        self.assertEqual(athene_view["open_requests"], [])
+        # the desktop's unfiltered view still sees both
+        self.assertEqual(len(core.status_snapshot()["recently_resolved"]), 2)
+
+    def test_turn_profile_follows_secret_scope_binding(self):
+        fake = types.ModuleType("agent.secret_scope")
+        setattr(fake, "current_secret_scope_home",
+                lambda: str(self.root / "profiles" / "daedalus"))
+        with mock.patch.dict(sys.modules, {"agent.secret_scope": fake}):
+            self.assertEqual(core._turn_profile(), "daedalus")
+
+    def test_turn_profile_falls_back_to_home_when_unbound(self):
+        fake = types.ModuleType("agent.secret_scope")
+        setattr(fake, "current_secret_scope_home", lambda: None)
+        with mock.patch.dict(sys.modules, {"agent.secret_scope": fake}):
+            with mock.patch.object(core, "_hermes_home",
+                                   lambda: self.root / "profiles" / "daedalus"):
+                self.assertEqual(core._turn_profile(), "daedalus")
+
+    def test_scope_refresh_pulls_fresh_env_into_installed_scope(self):
+        from agent.secret_scope import (build_profile_secret_scope, get_secret,
+                                        reset_secret_scope, set_secret_scope)
+        home = self.root / "profiles" / "athene"
+        (home / ".env").write_text("REFRESH_KEY=first\n", encoding="utf-8")
+        token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+        try:
+            (home / ".env").write_text("REFRESH_KEY=second\n", encoding="utf-8")
+            self.assertEqual(get_secret("REFRESH_KEY"), "first")
+            self.assertTrue(core.refresh_current_scope("athene"))
+            self.assertEqual(get_secret("REFRESH_KEY"), "second")
+        finally:
+            reset_secret_scope(token)
+
+    def test_scope_refresh_refuses_foreign_profile(self):
+        from agent.secret_scope import (build_profile_secret_scope, reset_secret_scope,
+                                        set_secret_scope)
+        home = self.root / "profiles" / "athene"
+        token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+        try:
+            self.assertFalse(core.refresh_current_scope("daedalus"))
+        finally:
+            reset_secret_scope(token)
+
+
+class RegistryStorageTests(TempHomeTestCase):
+    def test_registry_lives_outside_the_install_tree(self):
+        path = core._registry_path()
+        self.assertIn("plugin-data", path.parts)
+        self.assertNotIn("plugins", path.parts)
+
+    def test_registry_file_is_mode_600(self):
+        reg = core.get_registry()
+        reg.create([{"name": "M_KEY"}], "t", "")
+        self.assertEqual(oct(core._registry_path().stat().st_mode & 0o777), "0o600")
+
+    def test_legacy_registry_is_migrated_once(self):
+        reg = core.get_registry()
+        legacy = core._legacy_registry_path()
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"abc": {"id": "abc", "title": "old", "status": "open",
+                           "fields": [], "created": 1, "profile": "default"}}
+        legacy.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(legacy, 0o664)  # pre-0.4 registries were world-readable
+        self.assertIsNotNone(reg.get("abc"))  # triggers _load + migration
+        self.assertFalse(legacy.exists())
+        self.assertTrue(core._registry_path().exists())
+        self.assertEqual(reg.get("abc")["title"], "old")
+        self.assertEqual(oct(core._registry_path().stat().st_mode & 0o777), "0o600")
+
+
+class ToolHandlerTests(TempHomeTestCase):
+    """End-to-end tool behavior with a REAL scope and the canonical writer."""
+
+    @staticmethod
+    async def _find_open(reg, timeout):
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            open_requests = [r for r in reg.snapshot() if r["status"] == "open"]
+            if open_requests:
+                return open_requests[0]
+            await asyncio.sleep(0.05)
+        raise AssertionError("no open request appeared")
+
+    def _run_handler_scenario(self, coro_factory):
+        from agent.secret_scope import (build_profile_secret_scope, reset_secret_scope,
+                                        set_secret_scope)
+        home = self.root / "profiles" / "athene"
+
+        async def scenario():
+            token = set_secret_scope(build_profile_secret_scope(home),
+                                     profile_home=str(home))
+            try:
+                return await coro_factory()
+            finally:
+                reset_secret_scope(token)
+
+        return asyncio.run(scenario())
+
+    def test_prompt_handler_resolved_refreshes_scope(self):
+        reg = core.get_registry()
+
+        async def scenario_body():
+            from agent.secret_scope import get_secret
+            task = asyncio.create_task(tools._prompt_handler({
+                "fields": json.dumps([{"name": "HANDLER_KEY", "secret": True}]),
+                "title": "Test", "reason": "r", "timeout_seconds": 30,
+            }))
+            request = await self._find_open(reg, 5.0)
+            reg.resolve(request["id"], {"HANDLER_KEY": "handler-secret"})
+            result = json.loads(await task)
+            return result, get_secret("HANDLER_KEY")
+
+        result, secret = self._run_handler_scenario(scenario_body)
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(result["configured"], ["HANDLER_KEY"])
+        self.assertTrue(result["live"])              # scope refreshed in-process
+        self.assertEqual(secret, "handler-secret")   # visible to the SAME turn
+        self.assertNotIn("handler-secret", json.dumps(result))  # value never returned
+
+    def test_prompt_handler_failed_write_reports_failure(self):
+        reg = core.get_registry()
+
+        async def scenario_body():
+            task = asyncio.create_task(tools._prompt_handler({
+                "fields": [{"name": "HANDLER_FAIL"}],
+                "timeout_seconds": 30,
+            }))
+            request = await self._find_open(reg, 5.0)
+            with mock.patch("hermes_cli.config.save_env_value",
+                            side_effect=OSError("disk full")):
+                reg.resolve(request["id"], {"HANDLER_FAIL": "x"})
+            return json.loads(await task)
+
+        result = self._run_handler_scenario(scenario_body)
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["errors"])
+        self.assertFalse(result["live"])
+        self.assertIn("disk full", result["errors"][0])
+        self.assertIn("Do NOT continue", result["note"])
+
+    def test_status_handler_is_scoped_and_reports_late_completions(self):
+        reg = core.get_registry()
+
+        async def scenario_body():
+            from agent.secret_scope import get_secret
+            mine = reg.create([{"name": "LATE_KEY"}], "mine", "",
+                              profile="athene")["request"]
+            reg.create([{"name": "OTHER_KEY"}], "other", "", profile="default")
+            reg.resolve(mine["id"], {"LATE_KEY": "late-secret"})
+            first = json.loads(await tools._status_handler({}))
+            second = json.loads(await tools._status_handler({}))
+            return first, second, get_secret("LATE_KEY")
+
+        first, second, secret = self._run_handler_scenario(scenario_body)
+        self.assertEqual([r["title"] for r in first["recently_resolved"]], ["mine"])
+        self.assertEqual(first["recently_resolved"][0]["status"], "resolved")
+        self.assertEqual(first["scope_refreshed"], True)
+        self.assertEqual(secret, "late-secret")
+        # other profile's open request is invisible; consumed requests stop resurfacing
+        self.assertEqual(first["open_requests"], [])
+        self.assertEqual(second["recently_resolved"], [])
+
+    def test_status_handler_accepts_variables_as_json_string(self):
+        async def scenario_body():
+            with mock.patch.object(core, "check_variables") as check:
+                check.return_value = {"variables": [{"name": "X", "set": True}]}
+                return json.loads(await tools._status_handler({"variables": '["X"]'}))
+        result = self._run_handler_scenario(scenario_body)
+        self.assertEqual(result["checked_variables"], [{"name": "X", "set": True}])
+
+    def test_check_variables_returns_flags_only(self):
+        with mock.patch.object(core, "_get_env_value",
+                               side_effect=lambda n: "x" if n == "FLAG_KEY" else None):
+            out = core.check_variables(["FLAG_KEY", "MISSING_KEY"])
+        self.assertEqual(out["variables"], [{"name": "FLAG_KEY", "set": True},
+                                             {"name": "MISSING_KEY", "set": False}])
+        self.assertIsInstance(core.check_variables(["bad-name"]), str)
+        self.assertIsInstance(core.check_variables([]), str)
+
+    def test_no_value_leaks_into_status_results(self):
+        with mock.patch.object(core, "_get_env_value", return_value="SUPERSECRET"):
+            reg = core.get_registry()
+            rid = reg.create([{"name": "LEAK_KEY"}], "t", "")["request"]["id"]
+            reg.resolve(rid, {"LEAK_KEY": "SUPERSECRET"})
+            blob = json.dumps(core.status_snapshot())
+        self.assertNotIn("SUPERSECRET", blob)
+
+
+class CatalogTests(TempHomeTestCase):
+    def test_dynamic_catalog_discovers_declared_plugin_credentials(self):
+        plugin_dir = self.root / "plugins" / "fake-integration"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.yaml").write_text(
+            "name: fake-integration\nlabel: Fake\nrequires_env:\n"
+            "  - name: FAKE_API_KEY\n    secret: true\noptional_env:\n  - FAKE_HOST\n",
+            encoding="utf-8")
+        catalog = core.catalog()
+        ids = [i["id"] for i in catalog["integrations"]]
+        self.assertIn("plugin:fake-integration", ids)
+        entry = next(i for i in catalog["integrations"]
+                     if i["id"] == "plugin:fake-integration")
+        names = [f["name"] for f in entry["fields"]]
+        self.assertIn("FAKE_API_KEY", names)
+        self.assertIn("FAKE_HOST", names)
+        secret = next(f for f in entry["fields"] if f["name"] == "FAKE_API_KEY")
+        self.assertTrue(secret["secret"])
+
+
+class RegistrationTests(TempHomeTestCase):
+    def test_register_wires_tools_and_bundled_skill(self):
+        recorded = {"tools": [], "skills": []}
+
+        class FakeCtx:
+            def register_tool(self, name, toolset, schema, handler, **kwargs):
+                recorded["tools"].append((name, toolset))
+
+            def register_skill(self, name, path, description="", frontmatter=None):
+                recorded["skills"].append((name, description, frontmatter))
+
+        _pkg.register(FakeCtx())
+        self.assertEqual(
+            [t[0] for t in recorded["tools"]], ["env_setup_prompt", "env_setup_status"])
+        name, description, frontmatter = recorded["skills"][0]
+        self.assertEqual(name, "credential-setup-flow")
+        self.assertIn("credentials", description)
+        self.assertEqual(frontmatter["name"], "credential-setup-flow")
+
+
+class DashboardApiTests(TempHomeTestCase):
+    def test_backend_exposes_only_the_requests_flow(self):
+        spec = importlib.util.spec_from_file_location(
+            "env_setup_test_api", REPO / "dashboard" / "plugin_api.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        routes = sorted(getattr(r, "path", "?") for r in module.router.routes)
+        self.assertEqual(routes, ["/requests", "/requests/{rid}/cancel",
+                                  "/requests/{rid}/resolve"])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
-
-# ── profile binding (v0.3.4): requests are stamped with the owning profile ──
-
-def test_request_carries_profile_stamp(monkeypatch, tmp_path):
-    reg = _Registry()
-    athene_home = tmp_path / "profiles" / "athene"
-    monkeypatch.setattr(core, "_hermes_home", lambda: athene_home)
-    out = reg.create([{"name": "MY_KEY", "label": "Key"}], "T", "r")
-    assert out["request"]["profile"] == "athene"
-
-def test_request_default_profile_outside_profiles_dir(monkeypatch, tmp_path):
-    reg = _Registry()
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path)
-    out = reg.create([{"name": "MY_KEY"}], "T", "")
-    assert out["request"]["profile"] == "default"
-
-def test_resolve_writes_profile_env_not_caller_env(monkeypatch, tmp_path):
-    # gateway/backend context: default home; request owned by 'athene'
-    root = tmp_path
-    monkeypatch.setattr(core, "_hermes_home", lambda: root)
-    reg = _Registry()
-    out = reg.create([{"name": "MY_KEY", "secret": True}], "T", "")
-    assert out["request"]["profile"] == "default"  # created in default context
-    # simulate a profile-owned request: create under athene home
-    monkeypatch.setattr(core, "_hermes_home", lambda: root / "profiles" / "athene")
-    out2 = reg.create([{"name": "ATHENE_KEY", "secret": True}], "T2", "")
-    rid = out2["request"]["id"]
-    assert out2["request"]["profile"] == "athene"
-    # resolver runs in the GATEWAY (default home) — must still write athene's env
-    monkeypatch.setattr(core, "_hermes_home", lambda: root)
-    import os
-    os.environ.pop("ATHENE_KEY", None)
-    res = reg.resolve(rid, {"ATHENE_KEY": "sekrit"})
-    assert res["configured"] == ["ATHENE_KEY"]
-    assert (root / "profiles" / "athene" / ".env").read_text().find("ATHENE_KEY=sekrit") >= 0
-    assert not (root / ".env").exists() or "ATHENE_KEY" not in (root / ".env").read_text()
-    assert os.environ.get("ATHENE_KEY") is None  # gateway env stays clean
-
-def test_snapshot_filters_foreign_profiles(monkeypatch, tmp_path):
-    reg = _Registry()
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path / "profiles" / "athene")
-    r = reg.create([{"name": "A_KEY"}], "A", "")
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path)
-    reg.create([{"name": "D_KEY"}], "D", "")
-    only_athene = [x for x in reg.snapshot(profile="athene")]
-    assert [x["title"] for x in only_athene] == ["A"]
-    only_default = [x for x in reg.snapshot(profile="default")]
-    assert [x["title"] for x in only_default] == ["D"]
-    assert len(reg.snapshot()) == 2  # unfiltered view keeps everything
-
-
-def test_turn_profile_prefers_secret_scope_binding(monkeypatch, tmp_path):
-    # multiplexed gateway: the turn's scope binding is authoritative
-    fake_scope = types_mod.ModuleType("agent.secret_scope")
-    fake_scope.current_secret_scope_home = lambda: str(tmp_path / "profiles" / "athene")
-    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_scope)
-    # process home disagrees — scope must win
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path)
-    assert core._turn_profile() == "athene"
-
-def test_turn_profile_falls_back_to_home_when_unbound(monkeypatch, tmp_path):
-    fake_scope = types_mod.ModuleType("agent.secret_scope")
-    fake_scope.current_secret_scope_home = lambda: None   # no binding
-    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_scope)
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path / "profiles" / "daedalus")
-    assert core._turn_profile() == "daedalus"
-
-def test_turn_profile_without_scope_module(monkeypatch, tmp_path):
-    # scope import unavailable (CLI/kernels) → home fallback
-    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)
-    monkeypatch.setattr(core, "_hermes_home", lambda: tmp_path)
-    assert core._turn_profile() == "default"
+    unittest.main(verbosity=2)

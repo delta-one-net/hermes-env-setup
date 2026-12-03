@@ -14,29 +14,50 @@ returns field NAMES and set/unset flags only.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
 
+try:  # POSIX
+    import fcntl
+except ImportError:  # pragma: no cover - native Windows
+    fcntl = None
+try:  # native Windows
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 
 @contextlib.contextmanager
 def _file_lock(path: Path):
-    """Cross-process exclusive lock (POSIX flock) guarding one registry write."""
+    """Cross-process exclusive lock guarding one registry write (POSIX + Windows)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - native Windows
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            getattr(msvcrt, "locking")(fd, getattr(msvcrt, "LK_LOCK"), 1)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - native Windows
+                os.lseek(fd, 0, os.SEEK_SET)
+                getattr(msvcrt, "locking")(fd, getattr(msvcrt, "LK_UNLCK"), 1)
+        finally:
+            os.close(fd)
 
 logger = logging.getLogger("hermes.plugins.env-setup")
 
@@ -136,30 +157,55 @@ def _profiles_base(home: Path) -> Path:
     return home
 
 
-def _profile_env_path(profile: str, base: Path) -> Path:
-    return Path(base) / "profiles" / profile / ".env"
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
-def _write_env_line(path: Path, name: str, value: str) -> None:
-    """Set KEY=value in an .env file atomically (profile-scoped writer).
+def _valid_profile_name(profile) -> bool:
+    return isinstance(profile, str) and bool(_PROFILE_NAME_RE.match(profile))
 
-    save_env_value writes to get_hermes_home() of the CALLING process — the
-    gateway backend runs in the default home, so profile-scoped requests must
-    be written here instead. Quote values that would break dotenv parsing.
+
+def _profile_home(profile: str) -> Path:
+    """Home directory of *profile* ('default' is the root Hermes home)."""
+    base = _profiles_base(_hermes_home())
+    if profile == "default":
+        return base
+    if not _valid_profile_name(profile):
+        raise ValueError(f"invalid profile name {profile!r}")
+    return base / "profiles" / profile
+
+
+def refresh_current_scope(profile: str | None = None) -> bool:
+    """Pull the freshly written .env into the CURRENT agent scope.
+
+    The dashboard resolves a request in another process, so its write cannot
+    update this process's scope mapping. ``refresh_installed_secret_scope``
+    rebuilds the installed scope in place (public API) without exposing any
+    value to the model. Returns True when the current scope was refreshed.
     """
-    pattern = re.compile(rf"^{re.escape(name)}=")
-    if path.exists():
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-        kept = [l for l in lines if not pattern.match(l)]
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        kept = []
-    needs_quotes = re.search(r"[\s#\"']", value)
-    entry = f'{name}="{value}"' if needs_quotes else f"{name}={value}"
-    kept.append(entry + "\n")
-    tmp = path.with_suffix(".env.tmp")
-    tmp.write_text("".join(kept), encoding="utf-8")
-    os.replace(tmp, path)
+    profile = profile or _turn_profile()
+    try:
+        from agent.secret_scope import (
+            current_secret_scope, current_secret_scope_home, refresh_installed_secret_scope,
+        )
+        home = _profile_home(profile)
+        stamped = current_secret_scope_home()
+        if stamped is not None:
+            from hermes_constants import hermes_home_key
+            if hermes_home_key(stamped) != hermes_home_key(home):
+                return False  # the installed scope belongs to another profile
+        if current_secret_scope() is None:
+            # Unscoped process (classic CLI, single-profile host): only our own
+            # process home can be refreshed without a scope.
+            from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+            if hermes_home_key(get_routing_process_hermes_home()) != hermes_home_key(home):
+                return False
+            from hermes_cli.config import reload_env
+            reload_env()
+            return True
+        return refresh_installed_secret_scope(home)
+    except Exception:
+        logger.exception("env-setup: could not refresh the active profile scope")
+        return False
 
 
 def _broadcast(event: str, payload: dict | None) -> None:
@@ -233,38 +279,68 @@ def _catalog_field(spec: dict) -> dict:
 def write_values(values: dict, profile: str | None = None) -> dict:
     """Write KEY=VALUE pairs to the .env of the owning profile.
 
-    profile='default' (or None) → the canonical save_env_value path plus
-    os.environ mirroring (the calling process owns that .env).
-    Any other profile → writes to <root>/profiles/<name>/.env via the
-    profile-scoped writer and does NOT touch this process's environ —
-    the resolver runs in the gateway (default home) and must not leak
-    profile credentials into the gateway environment.
+    All writes go through Hermes' canonical ``save_env_value`` while bound to
+    the target profile's scope. That gives us the same validation, quoting,
+    locking, 0600 permissions and cache handling as core — and, for a routed
+    profile, publishes the new value only into that profile's scope, never into
+    the gateway's shared ``os.environ``.
     Returns {configured, skipped, errors}.
     """
     configured: list[str] = []
     skipped: list[str] = []
     errors: list[str] = []
     profile = profile or "default"
-    profile_env_path = None
-    if profile != "default":
-        profile_env_path = _profile_env_path(profile, _profiles_base(_hermes_home()))
+
+    items: list[tuple[str, str]] = []
     for name, value in values.items():
-        value = value if isinstance(value, str) else str(value)
+        if not _valid_env_name(name):
+            errors.append(f"{name}: invalid ENV name")
+            continue
+        if value is None:
+            value = ""
+        elif not isinstance(value, str):
+            value = str(value)
         if not value.strip():
             skipped.append(name)
             continue
+        items.append((name, value))
+
+    if not items:
+        return {"configured": configured, "skipped": skipped, "errors": errors}
+
+    try:
+        from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+        from hermes_cli.config import require_env_writable, save_env_value
+        home = _profile_home(profile)
+        # Never silently CREATE a named profile home: binding a scope would
+        # materialize the directory, defeating Hermes' typo guard. A profile
+        # must exist before credentials can be written into it.
+        if profile != "default" and not home.is_dir():
+            raise FileNotFoundError(
+                f"named profile home does not exist: {home} — create the profile first")
+        # Write under a scope bound to the TARGET profile (public API): the
+        # canonical writer then publishes into that profile's scope only — a
+        # routed profile's credentials never reach this process's os.environ.
+        token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
         try:
-            if profile_env_path is not None:
-                _write_env_line(profile_env_path, name, value)
-            else:
-                _save_env_value(name, value)
-                # Mirror the installer behaviour: also expose it to the running
-                # process so adapters pick it up without a restart.
-                os.environ[name] = value
-            configured.append(name)
-        except Exception as exc:  # .env write failed — report, continue
-            logger.exception("env-setup: failed writing %s", name)
-            errors.append(f"{name}: {exc}")
+            for name, value in items:
+                try:
+                    # save_env_value refuses managed-scope writes by returning;
+                    # require_env_writable turns that refusal into an error we
+                    # can report instead of a false "configured".
+                    require_env_writable(name, "set")
+                    save_env_value(name, value, env_path=home / ".env")
+                    configured.append(name)
+                except Exception as exc:
+                    logger.exception("env-setup: failed writing %s", name)
+                    errors.append(f"{name}: {exc}")
+        finally:
+            reset_secret_scope(token)
+    except Exception as exc:
+        logger.exception("env-setup: could not bind profile %s for .env write", profile)
+        for name, _value in items:
+            if name not in configured and not any(e.startswith(f"{name}:") for e in errors):
+                errors.append(f"{name}: {exc}")
     return {"configured": configured, "skipped": skipped, "errors": errors}
 
 
@@ -283,7 +359,7 @@ class _Request:
         self.title = title
         self.reason = reason
         self.fields = fields  # list of normalized field dicts (no values!)
-        self.status = "open"  # open | resolved | cancelled | superseded
+        self.status = "open"  # open | resolved | partial | failed | cancelled | superseded
         self.created = time.time()
         self.resolved_at: float | None = None
         self.configured: list[str] = []
@@ -306,18 +382,23 @@ class _Request:
             "skipped": list(self.skipped),
             "consumed": self.consumed,
             "profile": self.profile,
+            "errors": [],
         }
 
 
 def _registry_path() -> Path:
-    """One shared store across ALL hermes processes on this host (dashboard
-    server, agent gateway, kernels): the RAM-registry split when dashboard and
-    gateway restarted as separate processes — the chip polled one process's
-    empty copy while the agents filled the other (2026-11-16). The store lives
-    in the ROOT home's plugin dir, so every profile's requests share one file
-    (separation is the per-request profile stamp), and on a tenant pod it stays
-    inside that pod's HERMES_HOME."""
-    return _profiles_base(_hermes_home()) / "plugins" / "env-setup" / ".requests.json"
+    """Shared request store outside the plugin install tree.
+
+    ``hermes plugins update``/``remove`` owns ``plugins/<id>/`` — runtime state
+    must not live there. The store stays in the ROOT home's ``plugin-data`` so
+    the dashboard process, agent gateway and kernels all see the same file;
+    per-request profile stamps keep the logical views separated.
+    """
+    return _profiles_base(_hermes_home()) / "plugin-data" / PLUGIN_ID / "requests.json"
+
+
+def _legacy_registry_path() -> Path:
+    return _profiles_base(_hermes_home()) / "plugins" / PLUGIN_ID / ".requests.json"
 
 
 class _Registry:
@@ -335,6 +416,7 @@ class _Registry:
 
     def _load(self) -> dict[str, dict]:
         path = _registry_path()
+        self._migrate_legacy(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
@@ -345,12 +427,36 @@ class _Registry:
             logger.exception("env-setup: registry file unreadable — resetting")
         return {}
 
+    def _migrate_legacy(self, path: Path) -> None:
+        """One-shot move out of the pre-0.4 plugin install directory."""
+        legacy = _legacy_registry_path()
+        if path.exists() or not legacy.exists():
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(legacy, path)
+            os.chmod(path, 0o600)  # the legacy file predates the 0600 rule
+            logger.info("env-setup: migrated request registry to %s", path)
+        except OSError:
+            logger.exception("env-setup: could not migrate legacy request registry")
+
     def _save(self, requests: dict[str, dict]) -> None:
         path = _registry_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(requests), encoding="utf-8")
-        os.replace(tmp, path)
+        fd, tmp_name = tempfile.mkstemp(prefix=".requests-", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(requests, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     # -- internal maintenance ------------------------------------------------
 
@@ -388,9 +494,12 @@ class _Registry:
         with self._lock, _file_lock(_registry_path()):
             requests = self._load()
             self._prune(requests)
-            # Supersede any still-open request: one dialog at a time.
+            # One open dialog per profile. Another profile's request must never
+            # be superseded — the desktop can show both, and each resolves into
+            # its own profile's .env.
             for other in requests.values():
-                if other.get("status") == "open":
+                if (other.get("status") == "open"
+                        and (other.get("profile") or "default") == req.profile):
                     other["status"] = "superseded"
             requests[req.id] = req.public()
             self._save(requests)
@@ -407,22 +516,40 @@ class _Registry:
                 return {"error": f"no open request {rid!r}"}
             if not isinstance(values, dict):
                 return {"error": "values must be an object"}
-            allowed = {f["name"] for f in req.get("fields", [])}
+            fields = {f["name"]: f for f in req.get("fields", [])}
             for key in values:
-                if key not in allowed:
+                if key not in fields:
                     return {"error": f"field {key!r} was not part of request {rid!r}"}
+            missing = [
+                name for name, field in fields.items()
+                if field.get("required") and not field.get("set")
+                and not str(values.get(name, "")).strip()
+            ]
+            if missing:
+                return {"error": f"missing required field(s): {', '.join(missing)}"}
             written = write_values(values, profile=req.get("profile"))
             req["configured"] = written["configured"]
             req["skipped"] = written["skipped"]
             for name in (skipped or []):
-                if name in allowed and name not in req["configured"] and name not in req["skipped"]:
+                if name in fields and name not in req["configured"] and name not in req["skipped"]:
                     req["skipped"].append(name)
-            req["status"] = "resolved"
+            req["errors"] = written["errors"]
+            if written["errors"]:
+                req["status"] = "partial" if written["configured"] else "failed"
+            else:
+                req["status"] = "resolved"
             req["resolved_at"] = time.time()
             self._save(requests)
-        _broadcast("request.resolved", {"id": rid, "configured": req["configured"],
-                                        "skipped": req["skipped"]})
-        out = {"configured": req["configured"], "skipped": req["skipped"]}
+        _broadcast("request.resolved", {
+            "id": rid, "status": req["status"],
+            "configured": req["configured"], "skipped": req["skipped"],
+            "errors": req["errors"],
+        })
+        out = {
+            "status": req["status"],
+            "configured": req["configured"],
+            "skipped": req["skipped"],
+        }
         if written["errors"]:
             out["errors"] = written["errors"]
         return out
@@ -453,7 +580,7 @@ class _Registry:
             self._save(requests)
             out = []
             for req in sorted(requests.values(), key=lambda r: r.get("created", 0)):
-                if profile and req.get("profile") != profile:
+                if profile and (req.get("profile") or "default") != profile:
                     continue  # profile-scoped view: other profiles stay invisible
                 if req.get("status") == "open" or (include_resolved and not req.get("consumed")):
                     out.append(req)
@@ -550,14 +677,17 @@ def _dynamic_catalog() -> list[dict]:
     return out
 
 
-def status_snapshot() -> dict:
+def status_snapshot(profile: str | None = None) -> dict:
+    """Status for one profile's agent view (None = the desktop's all-profile view)."""
     reg = get_registry()
     now = time.time()
-    late = [r for r in reg.snapshot()
-            if r["status"] == "resolved" and not r["consumed"]
-            and r["resolved_at"] and now - r["resolved_at"] <= LATE_RESOLUTION_WINDOW_S]
+    requests = reg.snapshot(profile=profile)
+    late = [r for r in requests
+            if r.get("status") in ("resolved", "partial", "failed")
+            and not r.get("consumed") and r.get("resolved_at")
+            and now - r["resolved_at"] <= LATE_RESOLUTION_WINDOW_S]
     return {
         "integrations": catalog()["integrations"],
-        "open_requests": [r for r in reg.snapshot() if r["status"] == "open"],
+        "open_requests": [r for r in requests if r.get("status") == "open"],
         "recently_resolved": late,
     }

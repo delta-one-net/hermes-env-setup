@@ -31,10 +31,14 @@ geschrieben. Passwörter/Tokens erscheinen nie im Chat, nie in Transkripten,
 nie im Modellkontext. Das ist bei MSP-Kunden der Unterschied zwischen
 „Hermes einrichten können" und „niemand traut sich, Hermes Zugänge zu geben".
 
-- Repo: <https://github.com/delta-one-net/hermes-env-setup> (public, MIT, v0.3.0)
+- Repo: <https://github.com/delta-one-net/hermes-env-setup> (public, MIT, **v0.4.0**)
 - Läuft stabil auf 3 Profilen auf dem Hephaestus-Host (default, daedalus, overpoch)
-- Doctor-Verifikation: „runtime discovery, manifest parsing, import, and
-  registration passed — 2 tool(s)"
+- 29 hermetische Unit-Tests (Profil-Isolation, kanonische .env-Schreibweise,
+  partial/failed-Status, Registry-Migration) + `hermes plugins validate`
+  ohne Warnungen
+- Ab v0.4.0 liegt die Request-Registry unter `plugin-data/` — der
+  `|| plugins update`-Fallback im initContainer löscht offene Requests
+  nicht mehr ab
 
 ## Was im Chart zu bauen ist
 
@@ -109,14 +113,17 @@ initContainers:
 
 Für interne/Entwicklungs-Tenants: `main` ziehen (aktueller Stand beim
 Pod-Start). Für Kundentenants empfehle ich `ref:`-Pinning auf einen
-getesteten Commit-SHA — dann rollt nur, was abgesegnet wurde:
+getesteten Release-Commit. **Wichtig:** `hermes plugins install --ref`
+akzeptiert ausschließlich einen vollständigen 40-Zeichen-SHA — Branch-Namen,
+Tags und Kurz-SHAs werden abgewiesen. Der v0.4.0-Release-SHA steht im
+`CHANGELOG.md`:
 
 ```yaml
 bootstrapPlugins:
   enabled: true
   plugins:
     - repo: delta-one-net/hermes-env-setup
-      ref: 1d591a7   # getesteter Stand, bewusst bumpen
+      ref: <VOLLSTÄNDIGER 40-ZEICHEN-SHA DES v0.4.0-RELEASE-COMMITS>  # siehe CHANGELOG.md; bewusst bumpen
 ```
 
 ## Offene Punkte, die nur du beantworten kannst (2 Minuten)
@@ -140,6 +147,15 @@ bootstrapPlugins:
 
 ---
 
-*Verifiziert am Hephaestus-Host (Hermes v0.22.4): Installation + Enable +
+*Verifiziert am Hephaestus-Host (Hermes v0.23.6): Installation + Enable +
 Doctor auf 3 Profilen grün; non-interactive (`--enable --yes-deps`) Exit 0;
-Registry-Konflikt-Fall (`already exists`) per `plugins update` abgefangen.*
+Registry-Konflikt-Fall (`already exists`) per `plugins update` abgefangen.
+v0.4.0 zusätzlich: 29/29 hermetische Tests, `hermes plugins validate` ohne
+Warnungen, Profil-Isolation und kanonische .env-Schreibweise getestet.*
+
+*Hinweis zur Desktop-Hälfte: `desktop/plugin.js` lädt nur auf der Maschine,
+auf der die Desktop-App läuft — der initContainer provisioniert ausschließlich
+die Agent-Hälfte. Jedes Client-Gerät braucht einmalig den One-Click-Link
+`hermes://plugin/install?repo=delta-one-net/hermes-env-setup&enable=1`
+(andernfalls feuert das Tool, der Nutzer sieht kein Formular, der Agent läuft
+in den Timeout).*
