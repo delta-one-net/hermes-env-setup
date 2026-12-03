@@ -27,13 +27,14 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HERMES_HOME: /tmp/hermes-ci-home
-      HERMES_RUNTIME: ${{ runner.temp }}/hermes-agent
     steps:
       - uses: actions/checkout@v4
+      # $RUNNER_TEMP is a plain shell variable here; the runner context is
+      # not available in job-level env (that mistake yields zero jobs).
       - name: Fetch pinned Hermes runtime
         run: |
           git clone --depth 1 --branch v0.23.6 \
-            https://github.com/NousResearch/hermes-agent "$HERMES_RUNTIME"
+            https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
           mkdir -p "$HERMES_HOME"
       - name: Set up uv
         run: curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -41,10 +42,16 @@ jobs:
       # browser-harness's sdist metadata pins pillow==12.3.0) — the uv.lock
       # is the only consistent resolution, same one the PM installs.
       - name: Install Hermes from its uv.lock
-        run: uv sync --project "$HERMES_RUNTIME" --frozen
+        run: uv sync --project "$RUNNER_TEMP/hermes-agent" --frozen
       - name: Hermetic unit tests
-        run: uv run --project "$HERMES_RUNTIME" python -m unittest discover -s tests -v
+        run: >
+          uv run --project "$RUNNER_TEMP/hermes-agent"
+          python -m unittest discover -s tests -v
       - name: Plugin manifest + security validation
-        run: uv run --project "$HERMES_RUNTIME" hermes plugins validate "$GITHUB_WORKSPACE"
+        run: >
+          uv run --project "$RUNNER_TEMP/hermes-agent"
+          hermes plugins validate "$GITHUB_WORKSPACE"
       - name: Plugin doctor (import + registration probe)
-        run: uv run --project "$HERMES_RUNTIME" hermes plugins doctor "$GITHUB_WORKSPACE"
+        run: >
+          uv run --project "$RUNNER_TEMP/hermes-agent"
+          hermes plugins doctor "$GITHUB_WORKSPACE"
